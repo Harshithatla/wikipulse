@@ -33,6 +33,37 @@ flowchart LR
 
 ---
 
+## Results: 30 days live
+
+Ran on a laptop from **Nov 12 to Dec 11, 2026**, against the live Wikimedia stream
+(8 Wikipedias: en, de, fr, es, it, ja, pt, ru), loading BigQuery every hour.
+
+| | |
+|---|---|
+| Events ingested | **15.07 million** |
+| Edits (all pages, `type = edit`) | **8.06 million** |
+| Days of hourly loads | **30** |
+| Average hourly bot share (per wiki) | **24.5%** |
+| Stream kept after wiki filter | ~7 events/s (~80% of the global stream filtered out) |
+| Cost | **$0**: inside the BigQuery and Cloud Storage free tiers |
+| Tests | 44, green in CI |
+
+![Headline numbers from BigQuery](docs/images/headline_numbers.png)
+
+Measured, not estimated: a raw event is ~270 bytes in BigQuery (~230 MB/day), `page_hourly` grows
+~20 MB/day, and hourly compaction shrinks the lake by ~40% (62 MB of per-minute files → 36 MB of
+hourly files). The dips to zero in the charts are hours with no data, when the laptop was asleep or the
+stack was stopped. That's the honest cost of free, laptop-hosted compute.
+
+### Dashboard
+**[Open the live dashboard](https://datastudio.google.com/reporting/e81ed909-357c-4715-a430-d3a629ed025d)** (Data Studio, reads only the small summary tables)
+
+![Edits per hour by Wikipedia](docs/images/edits_per_hour.png)
+![Share of edits made by bots](docs/images/bot_share.png)
+![Trending articles](docs/images/trending_table.png)
+
+---
+
 ## Is it really free? Yes, with two honest caveats
 
 | Piece | Where it runs | Why it costs $0 |
@@ -164,6 +195,48 @@ its bucket only. There's no SA key in Terraform state.
 
 ---
 
+## Findings from the data
+
+**1. The overnight spike that wasn't editing.** On Nov 13, English Wikipedia's event volume doubled
+for five hours (~21K → ~53K events/hour). Bot share jumped from ~35% to ~80% while unique editors
+stayed flat, so the extra volume came from very few accounts. Drilling down, ~134K of those events
+were `log` entries from MediaWiki's `Maintenance script` account. An administrator had removed two
+inactive mentors from Wikipedia's new-editor mentorship program, and the system logged one
+reassignment per affected mentee. Human editing actually *dipped* in that window. Two lessons:
+**`events` and `edits` tell different stories** (the dashboard now plots edits), and **excluding bots
+and log events from the anomaly detector** kept the spike out of the alerts and the trending list.
+
+**2. Bots fill the night.** Bot share rises on most wikis overnight, sometimes to 80–90%. Bots
+don't work harder at night. Humans go to sleep, and a share is a ratio, so always check whether the
+numerator or the denominator moved.
+
+**3. English Wikipedia's editors follow the American day.** Unique editors on `enwiki` peak around
+17:00 UTC (~2,270/hour, noon in New York) and bottom out around 08:00 UTC (~1,240/hour).
+
+**4. Trending ranks surprise, not volume.** An article with 8 edits from 8 editors scored only 0.83,
+because it is busy every hour. One with 14 edits from 6 editors scored 13.95, because it is usually
+quiet. "Most edited" and "trending" are different questions.
+
+**Open question:** the edits chart shows one more sharp `enwiki` spike (~51K edits/hour around
+Nov 16) that I haven't investigated yet.
+
+---
+
+## What broke in production, and how I fixed it
+
+Real data and a real cloud account found problems the tests didn't:
+
+| Symptom | Root cause | Fix |
+|---|---|---|
+| Every edit storm alerted ~10 times | A 10-minute window sliding every minute puts each edit in 10 overlapping windows, and update mode emits all of them | `foreachBatch` collapses each micro-batch to the strongest window per article |
+| First `terraform apply` failed with `SERVICE_DISABLED` | Terraform reads the project through the Cloud Resource Manager API *before* it can enable that API | `make infra` enables the APIs with `gcloud` first |
+| `storage_guard` failed every hour | `INFORMATION_SCHEMA.TABLE_STORAGE` needs a per-project opt-in on new projects | Sum `INFORMATION_SCHEMA.PARTITIONS` per dataset instead: no opt-in, dataset-level permissions only |
+| Live mode silently fell back to synthetic data after a container restart | The source was set only in the shell for `make up-live`; `.env` still said `synthetic` | `make up` / `make up-live` now write the mode into `.env` |
+| Every trending article appeared twice | Login/account events for `enwiki` come from `auth.wikimedia.org`, so the wiki-to-host lookup returned two hosts | Take each wiki's host from article edits only (`APPROX_TOP_COUNT`) |
+| Summary tables would have outgrown the free tier within a year | Measured `page_hourly` at ~20 MB/day; 365-day retention ≈ 7 GB | Analytics retention lowered to 90 days, applied in place with Terraform |
+
+---
+
 ## Data model
 
 | Table | Grain | Notes |
@@ -201,5 +274,6 @@ The DAG tests need Airflow installed (see CI).
 * **Snowflake instead of BigQuery:** Snowflake has no permanent free tier (30-day trial), so it's
   the paid option. The swap is `load_job_config` → `COPY INTO` and the SQL dialect.
 * **dbt:** the `sql/` models map one-to-one to incremental dbt models with `insert_overwrite` on `hour_ts`.
+* **Keep `log_type` / `log_action`:** Wikimedia events say exactly what kind of log entry each one is; storing them would have identified finding #1 in one query.
 * **Alert fan-out:** a small consumer on `wiki.alerts` → Discord/Slack webhook.
 * **Observability:** expose `StreamingQueryListener` metrics to Prometheus/Grafana (both free, both in Compose).
